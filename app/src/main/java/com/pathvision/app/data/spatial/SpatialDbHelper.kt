@@ -31,14 +31,13 @@ class SpatialDbHelper(private val context: Context) {
         return SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READONLY)
     }
 
-    fun getRouteSegmentsForPath(startNodeId: Long, endNodeId: Long): List<SegmentEdge> {
+    fun getAllPedestrianEdges(): List<SegmentEdge> {
         val db = getDatabase()
         val edges = mutableListOf<SegmentEdge>()
-        
-        // Query local pedestrian edges table
+
         val cursor = db.rawQuery(
-            "SELECT id, start_node, end_node, distance_meters, slope_degrees, is_stairs, surface_quality FROM pedestrian_edges WHERE start_node >= ?",
-            arrayOf(startNodeId.toString())
+            "SELECT id, start_node, end_node, distance_meters, slope_degrees, is_stairs, surface_quality FROM ${DbConstants.TABLE_EDGES}",
+            null
         )
 
         cursor.use {
@@ -54,10 +53,13 @@ class SpatialDbHelper(private val context: Context) {
                         surfaceQuality = it.getFloat(6)
                     )
                 )
-                if (edges.size >= 25) break // Load next immediate walking segment batch
             }
         }
         db.close()
         return edges
+    }
+
+    fun getRouteSegmentsForPath(startNodeId: Long, endNodeId: Long): List<SegmentEdge> {
+        return getAllPedestrianEdges().filter { it.startNodeId >= startNodeId }.take(25)
     }
 }
