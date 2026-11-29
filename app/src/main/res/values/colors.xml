@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="pv_background">#121212</color>
+    <color name="pv_surface">#1E1E1E</color>
+    <color name="pv_path_accessible">#4CAF50</color>
+    <color name="pv_hazard_alert">#E57373</color>
+    <color name="pv_text_primary">#FFFFFF</color>
+    <color name="pv_text_secondary">#B0BEC5</color>
+</resources>
