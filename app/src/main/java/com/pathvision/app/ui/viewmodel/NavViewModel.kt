@@ -4,11 +4,13 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pathvision.app.data.routing.MobilityProfile
+import com.pathvision.app.data.routing.OfflinePathfinder
 import com.pathvision.app.data.routing.SegmentEdge
 import com.pathvision.app.data.routing.TraversabilityCalculator
+import com.pathvision.app.data.spatial.OfflineAssetVerifier
 import com.pathvision.app.data.spatial.SpatialDbHelper
 import com.pathvision.app.perception.DetectedObstacle
-import com.pathvision.app.perception.ObstacleDetector
+import com.pathvision.app.perception.ObstacleFilter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,7 +21,9 @@ data class NavUiState(
     val activeSegment: SegmentEdge? = null,
     val detectedObstacles: List<DetectedObstacle> = emptyList(),
     val isRerouting: Boolean = false,
-    val warningMessage: String? = null
+    val warningMessage: String? = null,
+    val totalDistanceMeters: Float = 0f,
+    val offlineAssetsReady: Boolean = false
 )
 
 class NavViewModel(application: Application) : AndroidViewModel(application) {
@@ -28,75 +32,99 @@ class NavViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<NavUiState> = _uiState.asStateFlow()
 
     private val dbHelper = SpatialDbHelper(application)
-    private val obstacleDetector = ObstacleDetector(application)
+    private val assetVerifier = OfflineAssetVerifier(application)
     private val mobilityProfile = MobilityProfile(avoidsStairs = true, maxSlopeDegrees = 5.0f)
     private val traversabilityCalculator = TraversabilityCalculator(mobilityProfile)
+    private val pathfinder = OfflinePathfinder(traversabilityCalculator)
+    private val obstacleFilter = ObstacleFilter(requiredConsecutiveHits = 2)
 
-    private val currentRouteEdges = mutableListOf<SegmentEdge>()
+    private var graphEdges: List<SegmentEdge> = emptyList()
+    private var activeRoute: List<SegmentEdge> = emptyList()
     private var routeIndex = 0
 
     init {
-        loadInitialRoute()
+        val report = assetVerifier.verify()
+        _uiState.value = _uiState.value.copy(offlineAssetsReady = report.isReadyForOfflineNav)
+        loadInitialRoute(1001L, 1050L)
     }
 
-    private fun loadInitialRoute() {
+    fun loadInitialRoute(startNodeId: Long, goalNodeId: Long) {
         viewModelScope.launch {
-            // Load initial walking route near Kadıköy / Beşiktaş test corridor
-            val edges = dbHelper.getRouteSegmentsForPath(startNodeId = 1001L, endNodeId = 1050L)
-            currentRouteEdges.clear()
-            currentRouteEdges.addAll(edges)
-            
-            if (currentRouteEdges.isNotEmpty()) {
-                evaluateNextSegment()
-            }
+            graphEdges = dbHelper.getAllPedestrianEdges()
+            val plan = pathfinder.findShortestPath(startNodeId, goalNodeId, graphEdges)
+            activeRoute = plan?.edges.orEmpty()
+            routeIndex = 0
+            _uiState.value = _uiState.value.copy(totalDistanceMeters = plan?.totalDistanceMeters ?: 0f)
+            evaluateNextSegment()
         }
     }
 
     private fun evaluateNextSegment() {
-        if (routeIndex < currentRouteEdges.size) {
-            val edge = currentRouteEdges[routeIndex]
-            val cost = traversabilityCalculator.calculateEdgeCost(edge)
+        val edge = activeRoute.getOrNull(routeIndex)
+        if (edge == null) {
+            _uiState.value = _uiState.value.copy(
+                activeSegment = null,
+                isRerouting = false,
+                currentInstruction = "Destination reached along offline route."
+            )
+            return
+        }
 
-            if (cost == Float.POSITIVE_INFINITY) {
-                // Hard constraint violated (e.g. stairs detected on wheelchair profile)
-                _uiState.value = _uiState.value.copy(
-                    warningMessage = "Barrier ahead: Stairs detected. Calculating alternative accessible path...",
-                    isRerouting = true
-                )
-                triggerRerouting()
-            } else {
-                _uiState.value = _uiState.value.copy(
-                    activeSegment = edge,
-                    warningMessage = null,
-                    isRerouting = false,
-                    currentInstruction = "Continue forward for ${edge.distanceMeters.toInt()} meters on smooth pavement."
-                )
-            }
+        val cost = traversabilityCalculator.calculateEdgeCost(edge)
+        if (cost.isInfinite()) {
+            _uiState.value = _uiState.value.copy(
+                warningMessage = "Barrier ahead: Stairs or steep slope excluded. Rerouting...",
+                isRerouting = true
+            )
+            triggerRerouting(edge.startNodeId, 1050L)
+        } else {
+            _uiState.value = _uiState.value.copy(
+                activeSegment = edge,
+                warningMessage = null,
+                isRerouting = false,
+                currentInstruction = "Continue forward for ${edge.distanceMeters.toInt()} meters on pavement."
+            )
         }
     }
 
     fun onObstaclesDetected(obstacles: List<DetectedObstacle>) {
-        val blockingObstacle = obstacles.find { it.relativeDistanceMeters < 2.0f && it.confidence > 0.7f }
-        if (blockingObstacle != null) {
+        val confirmedLabels = obstacleFilter.evaluate(
+            obstacles.filter { it.relativeDistanceMeters < 2.2f && it.confidence > 0.65f }.map { it.label }
+        )
+
+        if (confirmedLabels.isNotEmpty()) {
+            val label = confirmedLabels.first()
             _uiState.value = _uiState.value.copy(
                 detectedObstacles = obstacles,
-                warningMessage = "Obstacle detected (${blockingObstacle.label})! Re-evaluating path corridor."
+                warningMessage = "Confirmed obstacle ($label) ahead. Recalculating offline path...",
+                isRerouting = true
             )
-            // Update active edge obstacle cost and trigger local reroute
-            currentRouteEdges.getOrNull(routeIndex)?.let { edge ->
-                edge.obstacleCost = 5.0f
-                evaluateNextSegment()
+            activeRoute.getOrNull(routeIndex)?.let { currentEdge ->
+                currentEdge.obstacleCost = 10.0f
+                triggerRerouting(currentEdge.startNodeId, 1050L)
             }
         } else {
             _uiState.value = _uiState.value.copy(detectedObstacles = obstacles)
         }
     }
 
-    private fun triggerRerouting() {
+    private fun triggerRerouting(fromNodeId: Long, goalNodeId: Long) {
         viewModelScope.launch {
-            // Skip blocked edge and find feasible detour in local graph
-            routeIndex = (routeIndex + 1).coerceAtMost(currentRouteEdges.size - 1)
-            evaluateNextSegment()
+            val replan = pathfinder.findShortestPath(fromNodeId, goalNodeId, graphEdges)
+            if (replan != null && replan.edges.isNotEmpty()) {
+                activeRoute = replan.edges
+                routeIndex = 0
+                _uiState.value = _uiState.value.copy(
+                    totalDistanceMeters = replan.totalDistanceMeters,
+                    isRerouting = false
+                )
+                evaluateNextSegment()
+            } else {
+                _uiState.value = _uiState.value.copy(
+                    isRerouting = false,
+                    warningMessage = "No accessible offline detour found. Stop and check surroundings."
+                )
+            }
         }
     }
 }
